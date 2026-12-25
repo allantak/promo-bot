@@ -18,28 +18,11 @@ from telethon import errors, functions, types
 
 import historico_precos
 import observable
+import repetidas
 
 
 class _Reinicio(Exception):
     """Sentinela: substitui o os._exit de reiniciar_processo nos testes."""
-
-
-# ----------------------------------------------------------------------
-# Deduplicação
-# ----------------------------------------------------------------------
-class TestDedup:
-    def test_cache_comporta_mais_de_10_titulos(self):
-        assert observable.cache_links.maxsize >= 500
-        assert observable.cache_links.ttl == 300
-
-    def test_liberar_dedup_permite_nova_tentativa(self):
-        msg = "SSD Kingston NV3 1TB\nhttps://meli.la/abc"
-        assert observable.ja_foi_enviado(msg) is False
-        observable.liberar_dedup(msg)
-        assert observable.ja_foi_enviado(msg) is False   # liberado: não é duplicata
-
-    def test_liberar_dedup_de_titulo_inexistente_nao_quebra(self):
-        observable.liberar_dedup("Nunca visto\nhttps://meli.la/x")
 
 
 # ----------------------------------------------------------------------
@@ -238,7 +221,7 @@ class TestProcessarPromocao:
         assert len(threads) == 2
         assert all(t is not threading.main_thread() for t in threads)
 
-    def test_falha_na_conversao_libera_o_dedup(self, monkeypatch):
+    def test_falha_na_conversao_nao_registra_a_oferta(self, monkeypatch):
         monkeypatch.setattr(observable, "substituir_links_no_texto", lambda t: (t, False))
         publicados = []
         monkeypatch.setattr(observable, "publicar", lambda *a: publicados.append(a))
@@ -247,7 +230,7 @@ class TestProcessarPromocao:
 
         assert publicados == []
         # O mesmo produto vindo do outro canal ainda pode sair.
-        assert observable.ja_foi_enviado(self.TEXTO) is False
+        assert observable.oferta_repetida(repetidas.identificar(self.TEXTO)) is False
 
     def test_sucesso_publica_texto_convertido(self, monkeypatch):
         monkeypatch.setattr(observable, "substituir_links_no_texto",
@@ -261,7 +244,6 @@ class TestProcessarPromocao:
         texto, caminho_imagem = publicados[0][:2]
         assert "meli.la/MEU" in texto
         assert caminho_imagem is None
-        assert observable.ja_foi_enviado(self.TEXTO) is True   # marcado como enviado
 
     def test_foto_e_baixada_e_vai_para_publicar(self, monkeypatch, tmp_path):
         monkeypatch.setattr(observable, "substituir_links_no_texto", lambda t: (t, True))
@@ -473,7 +455,7 @@ class TestPostSemFoto:
 
         foto = SimpleNamespace(mime_type="image/jpeg", size=150_000)
         asyncio.run(observable.processar_promocao(_evento(TEXTO_PLACA, arquivo=foto, msg_id=1)))
-        observable.cache_links.clear()         # horas depois: já saiu do dedup
+        observable._atualizar_estado(lambda e: e.pop("ofertas_postadas"))   # um dia depois: já saiu da janela
         asyncio.run(observable.processar_promocao(_evento(TEXTO_PLACA, msg_id=2)))
 
         assert [metodo for metodo, _, _ in chamadas] == ["sendPhoto", "sendPhoto"]

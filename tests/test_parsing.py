@@ -1,5 +1,5 @@
 """
-Testes de regressão — parsing de mensagem, formatação e deduplicação.
+Testes de regressão — parsing de mensagem e formatação.
 """
 import observable
 
@@ -94,29 +94,3 @@ class TestFormatarMensagem:
         msg = "💰 R$ 10\nhttps://shopee.com.br/x"
         out = observable.formatar_mensagem(msg, "link", "amazon")
         assert "Oferta Encontrada" in out
-
-
-# ----------------------------------------------------------------------
-# ja_foi_enviado (cache de deduplicação)
-# ----------------------------------------------------------------------
-class TestJaFoiEnviado:
-    def test_primeira_vez_falso_segunda_verdadeiro(self):
-        msg = "Monitor LG 27 polegadas\nhttps://shopee.com.br/x"
-        assert observable.ja_foi_enviado(msg) is False   # MISS
-        assert observable.ja_foi_enviado(msg) is True    # HIT
-
-    def test_mesmo_titulo_canais_diferentes_e_duplicata(self):
-        a = "Headset HyperX Cloud\nhttps://shopee.com.br/a"
-        b = "Headset HyperX Cloud\nhttps://amazon.com.br/b"
-        assert observable.ja_foi_enviado(a) is False
-        # mesmo título normalizado => duplicata, mesmo com link diferente
-        assert observable.ja_foi_enviado(b) is True
-
-    def test_titulos_diferentes_nao_colidem(self):
-        assert observable.ja_foi_enviado("Teclado Mecânico\nhttps://shopee.com.br/a") is False
-        assert observable.ja_foi_enviado("Webcam Full HD\nhttps://shopee.com.br/b") is False
-
-    def test_normalizacao_ignora_emoji_e_caixa(self):
-        assert observable.ja_foi_enviado("🔥 SSD Kingston 480GB\nhttps://shopee.com.br/a") is False
-        # mesmo produto, com caixa/emoji diferentes => duplicata
-        assert observable.ja_foi_enviado("ssd kingston 480gb!!!\nhttps://shopee.com.br/b") is True

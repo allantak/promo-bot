@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 import os
 
 import historico_precos
+import repetidas
 
 load_dotenv()
 
@@ -124,15 +125,15 @@ SUSPENSAO_PEER_FLOOD = 24 * 3600
 ENCURTADORES_SEM_ID = ['s.shopee.com.br', 'shope.ee', 's.click.aliexpress.com', 'a.aliexpress.com']
 MAX_RESOLUCOES_POR_POST = 3
 
+# --- Promoção repetida (repetidas.py) ---
+# A mesma oferta só volta a sair depois desta janela, a não ser que o preço caia.
+JANELA_REPETIDA = timedelta(hours=float(os.getenv('JANELA_REPETIDA_HORAS') or 24))
+
 
 CANAIS_ALVO = [
     '@PoisonPromos',
     '@OQMDVPROMO'
 ]
-
-# Cache com TTL de 5 minutos e máximo de 500 entradas
-# A chave será o hash do título, o valor é irrelevante (usamos True)
-cache_links = TTLCache(maxsize=500, ttl=300)
 
 # Caminho absoluto: a sessão não pode depender do diretório de onde o bot é iniciado.
 # catch_up=True: ao (re)iniciar, busca o que foi postado enquanto o bot estava fora.
@@ -752,38 +753,6 @@ def converter_link_aliexpress(url_original: str) -> str:
         return None
 
 
-def _titulo_normalizado(texto: str) -> str:
-    titulo = parsear_mensagem(texto).get('titulo') or texto[:100]
-    titulo_normalizado = re.sub(r'[^\w\s]', '', titulo).lower().strip()
-    return re.sub(r'\s+', ' ', titulo_normalizado)
-
-
-def _chave_dedup(texto: str) -> str:
-    return hashlib.md5(_titulo_normalizado(texto).encode()).hexdigest()
-
-
-def liberar_dedup(texto: str):
-    """Desfaz a marcação de ja_foi_enviado quando a oferta NÃO chegou a ser
-    postada (ex.: conversão falhou): a mesma oferta vinda do outro canal ainda
-    deve ter a chance de sair."""
-    cache_links.pop(_chave_dedup(texto), None)
-
-
-def ja_foi_enviado(texto: str) -> bool:
-    titulo_normalizado = _titulo_normalizado(texto)
-    print(f"[cache] Título normalizado: '{titulo_normalizado}'")
-
-    chave = hashlib.md5(titulo_normalizado.encode()).hexdigest()
-
-    if chave in cache_links:
-        print(f"[cache] HIT — duplicata bloqueada: '{titulo_normalizado}'")
-        return True
-
-    cache_links[chave] = True
-    print(f"[cache] MISS — novo produto: '{titulo_normalizado}'")
-    return False
-
-
 def expandir_link_curto(url: str) -> str:
     """Segue os redirects de encurtadores genéricos e devolve a URL final da loja.
     Para qualquer outro domínio (ou em caso de erro) devolve a URL original,
@@ -960,6 +929,25 @@ def formatar_mensagem(texto_original: str, link_convertido: str, plataforma: str
     return msg
 
 
+def _link_ml_para_cupom(texto: str):
+    """Link de afiliado para o post de CUPOM do ML cujo link não converte: os
+    canais apontam para a própria vitrine ou para uma categoria, e a API só
+    aceita produto. O cupom vale sem o link, então ele sai com o último link do
+    ML que o nosso canal postou. None se o post não for de cupom."""
+    if not repetidas.e_post_de_cupom(texto):
+        return None
+    return _ler_estado().get('ultimo_link_meli')
+
+
+def guardar_link_meli(texto: str, texto_convertido: str):
+    """Guarda o link do ML de um post de produto que saiu (ver _link_ml_para_cupom)."""
+    if repetidas.e_post_de_cupom(texto):
+        return
+    link = next((u for u in padrao_link.findall(texto_convertido) if _link_e_de(u, ['meli.la'])), None)
+    if link:
+        _atualizar_estado(lambda estado: estado.__setitem__('ultimo_link_meli', link))
+
+
 def substituir_links_no_texto(texto: str):
     links_encontrados = re.findall(r'https?://\S+', texto)
     texto_final = texto
@@ -976,6 +964,11 @@ def substituir_links_no_texto(texto: str):
             return texto_final, False
 
         link_convertido = converter_link(link_alvo)
+
+        if not link_convertido and plataforma == 'mercadolivre':
+            link_convertido = _link_ml_para_cupom(texto)
+            if link_convertido:
+                print(f"[cupom] {link} não é de produto — cupom sai com o nosso último link do ML: {link_convertido}")
 
         if not link_convertido:
             print(f"[!] Falha ao converter o link da plataforma: {link}")
@@ -1115,7 +1108,7 @@ def ja_processado(chat_id: int, msg_id: int) -> bool:
     """True se o post já foi tratado (antes de um restart, inclusive). Com
     catch_up=True o Telethon reentrega o que chegou depois do último estado que
     ele salvou — até ~60 s antes de um restart abrupto; sem esta checagem, esses
-    posts sairiam duplicados no canal (o dedup por título vive só na memória)."""
+    posts seriam tratados duas vezes."""
     return msg_id <= _processados().get(str(chat_id), 0)
 
 
@@ -1124,6 +1117,33 @@ def marcar_processado(chat_id: int, msg_id: int):
     if msg_id > processados.get(str(chat_id), 0):
         processados[str(chat_id)] = msg_id
         _atualizar_estado(lambda estado: estado.__setitem__('ultimo_processado', dict(processados)))
+
+
+def _ofertas_na_janela(estado: dict, agora: float) -> list:
+    limite = agora - JANELA_REPETIDA.total_seconds()
+    return [r for r in estado.get('ofertas_postadas', []) if r['t'] > limite]
+
+
+def oferta_repetida(oferta) -> bool:
+    """A oferta já saiu no canal dentro da janela? Lida do disco: sobrevive ao
+    restart de cada deploy. Na dúvida (erro), o post sai."""
+    try:
+        anteriores = [
+            repetidas.Oferta(r['titulo'], r['chave'], r['centavos'], tuple(r['codigos']), r['corpo'])
+            for r in _ofertas_na_janela(_ler_estado(), time.time())
+        ]
+        return repetidas.ja_saiu(oferta, anteriores)
+    except Exception as e:
+        print(f"[repetida] Erro ao comparar a oferta (o post segue normal): {e!r}")
+        return False
+
+
+def registrar_oferta(oferta):
+    agora = time.time()
+
+    def alterar(estado):
+        estado['ofertas_postadas'] = _ofertas_na_janela(estado, agora) + [{'t': agora, **oferta._asdict()}]
+    _atualizar_estado(alterar)
 
 
 # Um post por vez: preserva a ordem e, numa VPS de 1 GB, evita várias marcas
@@ -1190,10 +1210,6 @@ async def processar_promocao(event):
             print(f"[filtro] Fora do nicho — ignorado ({nome_do_canal_origem})")
             return
 
-        if ja_foi_enviado(texto_da_mensagem):
-            print(f"[~] Duplicado ignorado ({nome_do_canal_origem})")
-            return
-
         # A conversão faz várias requisições HTTP síncronas: roda numa thread para
         # não congelar o event loop do Telethon (pings e recebimento de updates).
         # Na mesma thread, o preço é comparado com o histórico do produto.
@@ -1202,8 +1218,15 @@ async def processar_promocao(event):
         )
 
         if not houve_conversao:
-            liberar_dedup(texto_da_mensagem)
             print(f"[!] Nenhum link convertido — mensagem ignorada ({nome_do_canal_origem})")
+            return
+
+        # Depois da conversão, porque é ela que revela o produto do link: o mesmo
+        # produto chega com títulos diferentes de um canal para o outro.
+        oferta = repetidas.identificar(texto_da_mensagem, chave_produto)
+        if oferta_repetida(oferta):
+            print(f"[~] Repetida ignorada ({nome_do_canal_origem}): "
+                  f"{oferta.titulo or ' '.join(oferta.codigos) or 'mesmo texto'}")
             return
 
         print(f"\n[!] Oferta de: {nome_do_canal_origem}")
@@ -1215,6 +1238,9 @@ async def processar_promocao(event):
             foto_salva, caminho_imagem = await foto_para_post_sem_foto(chave_produto, pagina_produto)
 
         message_id = await asyncio.to_thread(publicar, texto_convertido, caminho_imagem, chave_produto, foto_salva)
+        if message_id:       # o que não saiu pode vir do outro canal
+            registrar_oferta(oferta)
+            guardar_link_meli(texto_da_mensagem, texto_convertido)
         await tratar_comentario_de_preco(avaliacao, message_id)
 
     except Exception as e:
